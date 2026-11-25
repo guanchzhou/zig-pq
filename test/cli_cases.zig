@@ -24,6 +24,7 @@ pub const cases = [_]Case{
         .stdout = "{\"results\":[[2,3]]}\n",
     },
     .{ .name = "error: width not divisible by m", .args = &.{"search"}, .stdin = "{\"data\":[[1,2,3]],\"queries\":[[1,2,3]],\"m\":2}", .stderr = "InvalidShape", .exit = 1 },
+    .{ .name = "error: ragged rows", .args = &.{"search"}, .stdin = "{\"data\":[[1,2],[3]],\"queries\":[[1,2]],\"m\":1}", .stderr = "data row 1 has 1 values, expected 2", .exit = 1 },
     .{ .name = "error: query width", .args = &.{"search"}, .stdin = "{\"data\":[[1,2]],\"queries\":[[1]],\"m\":1}", .stderr = "queries have 1 values, data has 2", .exit = 1 },
     .{ .name = "error: truncated JSON", .args = &.{"search"}, .stdin = "{", .stderr = "invalid input", .exit = 1 },
     .{ .name = "error: unknown command", .args = &.{"bogus"}, .stderr = "unknown command: bogus", .exit = 2 },

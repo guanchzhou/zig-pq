@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.3 - 2026-11-25
+
+- Use checked multiplication in `Codebook.validate` and `pq.train`, checking `n < k` before allocation.
+- Validate finite values across `pq` and `ivf`, guard against `f64` residual overflow, and perform full validation in `ivf.Index.validate()`.
+- Tighten `kmeans` bounds (`k <= maxInt(u32)`, `[]usize` cluster counts, and integer seed draw) and validate ragged rows in the CLI before allocation.
+- Unroll `Codebook.adcUnchecked` 4x with per-list code validation, and use a max-heap for `nprobe` selection in `ivf.search`.
+
 ## 0.1.2 - 2026-10-25
 
 - Fix a double free in `ivf.build` when `Index.add` fails after `ivf.fromParts`, and a codebook leak when `ivf.fromParts` fails. `ivf.fromParts` takes ownership only on success.

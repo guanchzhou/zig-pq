@@ -6,7 +6,7 @@ const std = @import("std");
 
 pub const Error = error{ OutOfMemory, TooFewPoints, DimensionMismatch, NonFiniteValue };
 
-fn checkFinite(data: []const f32) Error!void {
+pub fn checkFinite(data: []const f32) Error!void {
     for (data) |v| if (!std.math.isFinite(v)) return error.NonFiniteValue;
 }
 
@@ -22,6 +22,7 @@ fn uniform(seed: u64, i: u64) f64 {
 }
 
 pub fn dist2(a: []const f32, b: []const f32) f64 {
+    std.debug.assert(a.len == b.len);
     const lanes = 4;
     const Vec32 = @Vector(lanes, f32);
     const Vec64 = @Vector(lanes, f64);
@@ -59,7 +60,7 @@ pub fn nearest(centroids: []const f32, x: []const f32) struct { index: u32, dist
     return .{ .index = best, .dist2 = best_d };
 }
 
-fn lloydStepBuf(data: []const f32, d: usize, centroids: []f32, assign: []u32, sums: []f64, counts: []u32) f64 {
+fn lloydStepBuf(data: []const f32, d: usize, centroids: []f32, assign: []u32, sums: []f64, counts: []usize) f64 {
     const n = data.len / d;
     const k = centroids.len / d;
     var objective: f64 = 0;
@@ -89,12 +90,13 @@ pub fn lloydStep(gpa: std.mem.Allocator, data: []const f32, d: usize, centroids:
     if (d == 0 or data.len % d != 0 or centroids.len == 0 or centroids.len % d != 0) return error.DimensionMismatch;
     const n = data.len / d;
     const k = centroids.len / d;
+    if (k > std.math.maxInt(u32)) return error.DimensionMismatch;
     if (assign.len != n) return error.DimensionMismatch;
     try checkFinite(data);
     try checkFinite(centroids);
     const sums = try gpa.alloc(f64, k * d);
     defer gpa.free(sums);
-    const counts = try gpa.alloc(u32, k);
+    const counts = try gpa.alloc(usize, k);
     defer gpa.free(counts);
     return lloydStepBuf(data, d, centroids, assign, sums, counts);
 }
@@ -102,6 +104,7 @@ pub fn lloydStep(gpa: std.mem.Allocator, data: []const f32, d: usize, centroids:
 /// Trains `k` centroids of width `d` on `data` with k-means++ seeding and `iters` Lloyd iterations.
 pub fn train(gpa: std.mem.Allocator, data: []const f32, d: usize, k: usize, iters: usize, seed: u64, out: []f32) Error!f64 {
     if (d == 0 or data.len % d != 0) return error.DimensionMismatch;
+    if (k > std.math.maxInt(u32)) return error.DimensionMismatch;
     if (out.len != std.math.mul(usize, k, d) catch return error.DimensionMismatch) return error.DimensionMismatch;
     const n = data.len / d;
     if (n < k or k == 0) return error.TooFewPoints;
@@ -109,7 +112,7 @@ pub fn train(gpa: std.mem.Allocator, data: []const f32, d: usize, k: usize, iter
     const closest = try gpa.alloc(f64, n);
     defer gpa.free(closest);
     var draw: u64 = 0;
-    const first: usize = @min(n - 1, @as(usize, @intFromFloat(uniform(seed, draw) * @as(f64, @floatFromInt(n)))));
+    const first: usize = @intCast(splitmix64(seed, draw) % @as(u64, n));
     draw += 1;
     @memcpy(out[0..d], data[first * d ..][0..d]);
     for (0..n) |i| closest[i] = dist2(out[0..d], data[i * d ..][0..d]);
@@ -134,7 +137,7 @@ pub fn train(gpa: std.mem.Allocator, data: []const f32, d: usize, k: usize, iter
     defer gpa.free(assign);
     const sums = try gpa.alloc(f64, k * d);
     defer gpa.free(sums);
-    const counts = try gpa.alloc(u32, k);
+    const counts = try gpa.alloc(usize, k);
     defer gpa.free(counts);
     var objective: f64 = 0;
     for (0..iters) |_| objective = lloydStepBuf(data, d, out, assign, sums, counts);
@@ -201,4 +204,24 @@ fn trainAlloc(gpa: std.mem.Allocator, data: []const f32) !void {
 test "train and lloydStep free everything on allocation failure" {
     const data = [_]f32{ 0, 0, 1, 0, 0, 1, 5, 5, 6, 5, 5, 6 };
     try std.testing.checkAllAllocationFailures(std.testing.allocator, trainAlloc, .{@as([]const f32, &data)});
+}
+
+test "train and lloydStep reject k above maxInt(u32)" {
+    if (@bitSizeOf(usize) > 32) {
+        const over_k: usize = @as(usize, std.math.maxInt(u32)) + 1;
+        var out: [1]f32 = undefined;
+        try std.testing.expectError(error.DimensionMismatch, train(std.testing.failing_allocator, &.{ 1, 2 }, 1, over_k, 1, 0, &out));
+        var dummy_centroids = @as([*]f32, @ptrCast(&out))[0..over_k];
+        var assign: [1]u32 = undefined;
+        try std.testing.expectError(error.DimensionMismatch, lloydStep(std.testing.failing_allocator, &.{1}, 1, dummy_centroids[0..over_k], &assign));
+    }
+}
+
+test "train handles single-point dataset cleanly" {
+    const gpa = std.testing.allocator;
+    const data = [_]f32{ 3.5, -2.0 };
+    var c: [2]f32 = undefined;
+    const obj = try train(gpa, &data, 2, 1, 3, 42, &c);
+    try std.testing.expectEqual(@as(f64, 0), obj);
+    try std.testing.expectEqualSlices(f32, &data, &c);
 }

@@ -29,9 +29,11 @@ pub const Codebook = struct {
         gpa.free(cb.centroids);
     }
 
-    fn validate(cb: Codebook) Error!void {
+    pub fn validate(cb: Codebook) Error!void {
         if (cb.nbits == 0 or cb.nbits > 8) return error.BitsOutOfRange;
-        if (cb.m == 0 or cb.d == 0 or cb.d % cb.m != 0 or cb.centroids.len != cb.ksub() * cb.d) return error.InvalidShape;
+        if (cb.m == 0 or cb.d == 0 or cb.d % cb.m != 0) return error.InvalidShape;
+        const expected = std.math.mul(usize, cb.ksub(), cb.d) catch return error.InvalidShape;
+        if (cb.centroids.len != expected) return error.InvalidShape;
     }
 
     fn sub(cb: Codebook, j: usize) []const f32 {
@@ -39,7 +41,7 @@ pub const Codebook = struct {
         return cb.centroids[j * w ..][0..w];
     }
 
-    fn checkCode(cb: Codebook, code: []const u8) Error!void {
+    pub fn checkCode(cb: Codebook, code: []const u8) Error!void {
         if (code.len != cb.m) return error.DimensionMismatch;
         const k = cb.ksub();
         for (code) |c| if (c >= k) return error.InvalidCode;
@@ -49,6 +51,7 @@ pub const Codebook = struct {
     pub fn encode(cb: Codebook, x: []const f32, out: []u8) Error!void {
         try cb.validate();
         if (x.len != cb.d or out.len != cb.m) return error.DimensionMismatch;
+        try kmeans.checkFinite(x);
         const s = cb.dsub();
         for (0..cb.m) |j| out[j] = @intCast(kmeans.nearest(cb.sub(j), x[j * s ..][0..s]).index);
     }
@@ -56,22 +59,57 @@ pub const Codebook = struct {
     /// The ADC table for query `q`: `m * ksub` squared distances.
     pub fn table(cb: Codebook, q: []const f32, out: []f32) Error!void {
         try cb.validate();
-        if (q.len != cb.d or out.len != cb.m * cb.ksub()) return error.DimensionMismatch;
+        const tab_len = std.math.mul(usize, cb.m, cb.ksub()) catch return error.InvalidShape;
+        if (q.len != cb.d or out.len != tab_len) return error.DimensionMismatch;
+        try kmeans.checkFinite(q);
         const s = cb.dsub();
+        const ksub_n = cb.ksub();
         for (0..cb.m) |j| {
             const c = cb.sub(j);
-            for (0..cb.ksub()) |k| out[j * cb.ksub() + k] = @floatCast(kmeans.dist2(c[k * s ..][0..s], q[j * s ..][0..s]));
+            const row = out[j * ksub_n ..][0..ksub_n];
+            const qsub = q[j * s ..][0..s];
+            for (0..ksub_n) |k| row[k] = @floatCast(kmeans.dist2(c[k * s ..][0..s], qsub));
         }
+    }
+
+    /// Fast ADC distance assuming `cb` is valid, `tab.len == cb.m * cb.ksub()`,
+    /// `code.len == cb.m`, and every `code[j] < cb.ksub()`.
+    pub fn adcUnchecked(cb: Codebook, tab: []const f32, code: []const u8) f32 {
+        const ksub_n = cb.ksub();
+        const m = cb.m;
+        std.debug.assert(code.len == m);
+        std.debug.assert(tab.len == m * ksub_n);
+        var s0: f32 = 0;
+        var s1: f32 = 0;
+        var s2: f32 = 0;
+        var s3: f32 = 0;
+        var j: usize = 0;
+        var tab_off: usize = 0;
+        while (j + 4 <= m) : (j += 4) {
+            s0 += tab[tab_off + code[j]];
+            tab_off += ksub_n;
+            s1 += tab[tab_off + code[j + 1]];
+            tab_off += ksub_n;
+            s2 += tab[tab_off + code[j + 2]];
+            tab_off += ksub_n;
+            s3 += tab[tab_off + code[j + 3]];
+            tab_off += ksub_n;
+        }
+        var s = (s0 + s1) + (s2 + s3);
+        while (j < m) : (j += 1) {
+            s += tab[tab_off + code[j]];
+            tab_off += ksub_n;
+        }
+        return s;
     }
 
     /// The ADC distance of `code` from a table written by `table`.
     pub fn adc(cb: Codebook, tab: []const f32, code: []const u8) Error!f32 {
         try cb.validate();
-        if (tab.len != cb.m * cb.ksub()) return error.DimensionMismatch;
+        const tab_len = std.math.mul(usize, cb.m, cb.ksub()) catch return error.InvalidShape;
+        if (tab.len != tab_len) return error.DimensionMismatch;
         try cb.checkCode(code);
-        var s: f32 = 0;
-        for (code, 0..) |c, j| s += tab[j * cb.ksub() + c];
-        return s;
+        return cb.adcUnchecked(tab, code);
     }
 
     /// Writes the reconstruction of `code`.
@@ -89,6 +127,7 @@ pub fn fromCentroids(gpa: std.mem.Allocator, d: usize, m: usize, nbits: u8, cent
     if (m == 0 or d == 0 or d % m != 0) return error.InvalidShape;
     if (nbits == 0 or nbits > 8) return error.BitsOutOfRange;
     if (centroids.len != std.math.mul(usize, @as(usize, 1) << @intCast(nbits), d) catch return error.InvalidShape) return error.InvalidShape;
+    try kmeans.checkFinite(centroids);
     return .{ .d = d, .m = m, .nbits = nbits, .centroids = try gpa.dupe(f32, centroids) };
 }
 
@@ -99,13 +138,18 @@ pub fn train(gpa: std.mem.Allocator, data: []const f32, d: usize, m: usize, nbit
     const n = data.len / d;
     const s = d / m;
     const k = @as(usize, 1) << @intCast(nbits);
-    const cents = try gpa.alloc(f32, m * k * s);
+    if (n < k) return error.TooFewPoints;
+    try kmeans.checkFinite(data);
+    const cents_len = std.math.mul(usize, k, d) catch return error.InvalidShape;
+    const sub_len = std.math.mul(usize, n, s) catch return error.InvalidShape;
+    const cents = try gpa.alloc(f32, cents_len);
     errdefer gpa.free(cents);
-    const subdata = try gpa.alloc(f32, n * s);
+    const subdata = try gpa.alloc(f32, sub_len);
     defer gpa.free(subdata);
+    const sub_cents_len = k * s;
     for (0..m) |j| {
         for (0..n) |i| @memcpy(subdata[i * s ..][0..s], data[i * d + j * s ..][0..s]);
-        _ = try kmeans.train(gpa, subdata, s, k, iters, kmeans.splitmix64(seed, j), cents[j * k * s ..][0 .. k * s]);
+        _ = try kmeans.train(gpa, subdata, s, k, iters, kmeans.splitmix64(seed, j), cents[j * sub_cents_len ..][0..sub_cents_len]);
     }
     return .{ .d = d, .m = m, .nbits = nbits, .centroids = cents };
 }
@@ -189,4 +233,57 @@ test "train and fromCentroids free everything on allocation failure" {
     var data: [8 * 4]f32 = undefined;
     for (&data, 0..) |*x, i| x.* = @floatFromInt(i % 7);
     try std.testing.checkAllAllocationFailures(std.testing.allocator, trainAlloc, .{@as([]const f32, &data)});
+}
+
+test "validate rejects ksub * d overflow and train rejects TooFewPoints before allocating" {
+    var cents = [_]f32{ 0, 1 };
+    const overflow_cb: Codebook = .{
+        .d = std.math.maxInt(usize) / 2,
+        .m = 1,
+        .nbits = 2,
+        .centroids = &cents,
+    };
+    try std.testing.expectError(error.InvalidShape, overflow_cb.validate());
+    var code: [1]u8 = undefined;
+    try std.testing.expectError(error.InvalidShape, overflow_cb.encode(&.{0}, &code));
+
+    const small_data = [_]f32{ 1, 2, 3, 4 };
+    try std.testing.expectError(error.TooFewPoints, train(std.testing.failing_allocator, &small_data, 2, 1, 2, 1, 0));
+}
+
+test "fromCentroids, encode and table reject non-finite values" {
+    const gpa = std.testing.allocator;
+    try std.testing.expectError(error.NonFiniteValue, fromCentroids(gpa, 2, 1, 1, &.{ 0, 0, std.math.nan(f32), 1 }));
+    try std.testing.expectError(error.NonFiniteValue, fromCentroids(gpa, 2, 1, 1, &.{ 0, 0, std.math.inf(f32), 1 }));
+    const cb = try fromCentroids(gpa, 2, 1, 1, &.{ 0, 0, 1, 1 });
+    defer cb.deinit(gpa);
+    var code: [1]u8 = undefined;
+    var tab: [2]f32 = undefined;
+    try std.testing.expectError(error.NonFiniteValue, cb.encode(&.{ std.math.nan(f32), 0 }, &code));
+    try std.testing.expectError(error.NonFiniteValue, cb.encode(&.{ -std.math.inf(f32), 0 }, &code));
+    try std.testing.expectError(error.NonFiniteValue, cb.table(&.{ 0, std.math.nan(f32) }, &tab));
+    try std.testing.expectError(error.NonFiniteValue, cb.table(&.{ 0, std.math.inf(f32) }, &tab));
+}
+
+test "adcUnchecked matches adc across unrolled and tail subspace counts" {
+    const gpa = std.testing.allocator;
+    inline for (.{ 1, 2, 3, 4, 5, 7, 8, 9 }) |m| {
+        const d = m * 2;
+        const nbits: u8 = 3;
+        const ksub_n: usize = 1 << nbits;
+        const cents = try gpa.alloc(f32, ksub_n * d);
+        defer gpa.free(cents);
+        for (cents, 0..) |*v, i| v.* = @as(f32, @floatFromInt((i * 17) % 29)) - 14.0;
+        const cb = try fromCentroids(gpa, d, m, nbits, cents);
+        defer cb.deinit(gpa);
+        var q: [d]f32 = undefined;
+        for (&q, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i)) * 0.25 - 1.0;
+        var tab: [m * ksub_n]f32 = undefined;
+        try cb.table(&q, &tab);
+        var code: [m]u8 = undefined;
+        for (&code, 0..) |*c, j| c.* = @intCast((j * 3 + 1) % ksub_n);
+        const checked = try cb.adc(&tab, &code);
+        const unchecked = cb.adcUnchecked(&tab, &code);
+        try std.testing.expectEqual(checked, unchecked);
+    }
 }
