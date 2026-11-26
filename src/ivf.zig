@@ -374,11 +374,11 @@ test "search max-heap probe selection matches exact nearest lists including ties
     // 6 coarse centroids: lists 1 and 3 tie at distance 1 from origin, list 4 is at distance 0.25.
     const coarse = try gpa.dupe(f32, &.{
         10, 0, // l = 0, dist2 = 100
-        1,  0, // l = 1, dist2 = 1
-        5,  0, // l = 2, dist2 = 25
+        1, 0, // l = 1, dist2 = 1
+        5, 0, // l = 2, dist2 = 25
         -1, 0, // l = 3, dist2 = 1 (ties l = 1, higher list id)
         0.5, 0, // l = 4, dist2 = 0.25
-        2,  0, // l = 5, dist2 = 4
+        2, 0, // l = 5, dist2 = 4
     });
     var ix = try fromParts(gpa, 2, coarse, cb);
     defer ix.deinit(gpa);
